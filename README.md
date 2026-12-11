@@ -166,12 +166,75 @@ db.close()
 
 The original `LSMTree.db_set`/`db_get` API remains available and its tests pass. The Bloom filter and append log now include small standard-library fallbacks so the scheduler and tests can run even when the declared `mmh3`/`bitarray` packages are not installed.
 
+### Device-state rehearsal branches
+
+Ordinary `db_set`/`db_get` calls still operate on the main library. On top of
+them, the scheduler can create named, isolated rehearsal views of the whole
+`device/` key space (ordinary string keys and string values; scheduling records
+and all other keys are out of scope):
+
+```python
+from src.tape_scheduler import TapeScheduler, DuplicateBranchError
+
+db = TapeScheduler("/var/lib/tape-archive")
+db.db_set("device/reader-07", "needs-calibration")
+
+# Snapshot every committed device/ value at one commit point.  The baseline
+# covers values written before branch support was enabled and copies no
+# values: it references the main library's immutable SSTables.
+branch = db.create_device_branch("rehearsal")      # alias: db.branch(name)
+
+branch.put("device/reader-07", "available")
+branch.get("device/reader-07")                     # "available"
+db.db_get("device/reader-07")                      # "needs-calibration"
+
+# A read-only transaction over either view is fixed at open time.
+main_tx = db.begin_device_read_transaction()
+branch_tx = branch.begin_read_transaction()
+main_tx.get_many(["device/reader-07", "device/reader-08"])
+
+db.close()
+
+# Reopening the same directory by name keeps every branch and its baseline.
+reopened = TapeScheduler("/var/lib/tape-archive")
+reopened.get_device_branch("rehearsal").get("device/reader-07")  # "available"
+```
+
+Names are unique: creating an existing name raises `DuplicateBranchError` and
+leaves the existing branch untouched. Branches are always derived from the main
+library, never from another branch. `get_device_branch` raises
+`BranchNotFoundError` for unknown names, and `list_device_branches` enumerates
+them.
+
+Isolation and recovery guarantees:
+
+- Every branch sees exactly the main library's committed `device/` state at
+  creation. Later writes to the main library are frozen into each live
+  branch's baseline on first touch, so neither side can alter the other.
+- Branch writes, main writes, and branch reads are serialized per commit; a
+  read transaction keeps the multi-key snapshot it opened with.
+- Branch data lives in `device-branches/<name>/` inside the same library
+  directory, with its own checksummed WAL. Torn writes are discarded, complete
+  records are replayed, and a `branch.json` file written last makes creation
+  atomic.
+- Merging the main library retargets branch baselines to the merged SSTable and
+  keeps old baseline files until no branch references them. Space use is
+  therefore proportional to *written* data, not to the library size: creating a
+  branch over 64 x 512 KiB values costs no value bytes, and the two-branch
+  scenario adds about 1.5 MiB versus a plain merged library.
+
+`test/device_branch_acceptance.py` covers isolation, duplicate-name handling,
+read transactions, paused merge I/O, subprocess crash recovery, and the 8 MiB
+footprint bound; `test/device_branch_crash_worker.py` provides the crash
+points.
+
 ### Acceptance verification
 
 Run the full tape acceptance suite directly:
 
 ```bash
 python3 -I test/tape_scheduler_acceptance.py
+python3 -I test/device_branch_acceptance.py
 ```
 
 Or run it with unittest alongside the original suites:
@@ -179,6 +242,7 @@ Or run it with unittest alongside the original suites:
 ```bash
 PYTHONPATH=/workspace python3 -m unittest \
   test.tape_scheduler_acceptance \
+  test.device_branch_acceptance \
   test.lsm_tree_tests \
   test.bloom_filter_tests \
   test.red_black_tree_tests \

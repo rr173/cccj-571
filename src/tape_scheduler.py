@@ -11,6 +11,10 @@ keeping one clear contract:
 * :meth:`TapeScheduler.begin_read_transaction` opens an MVCC-style immutable
   snapshot; both reservation and bandwidth queries on that transaction observe
   the same committed state.
+* :meth:`TapeScheduler.create_device_branch` cuts a named, copy-on-write
+  rehearsal branch of the ``device/`` key space.  The main library and every
+  branch can then overwrite or add device keys without affecting each other,
+  and each view supports its own immutable read transaction.
 
 Rejection outcomes are represented by :class:`ReservationResult` codes and by
 matching exception types for callers that prefer exceptions.
@@ -20,15 +24,23 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import shutil
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from urllib.parse import quote as _url_quote
 
 from .lsm_store import LSMStore, MergeGate
 
 CONFIG_KEY = "tape:config:v1"
 RESERVATION_PREFIX = "tape:reservation:"
+
+# Device-state rehearsal branches cover only ordinary string keys beneath this
+# prefix.  Scheduling records and all other keys are outside the branch scope.
+DEVICE_PREFIX = "device/"
+BRANCHES_DIRECTORY = "device-branches"
 
 STATUS_ACTIVE = "active"
 STATUS_CANCELLED = "cancelled"
@@ -97,6 +109,24 @@ class ReservationNotFoundError(TapeSchedulerError):
 
 class TransactionClosedError(TapeSchedulerError):
     code = "TRANSACTION_CLOSED"
+
+
+class BranchError(TapeSchedulerError):
+    """Base class for device-state rehearsal branch errors."""
+
+    code = "BRANCH_ERROR"
+
+
+class DuplicateBranchError(BranchError):
+    code = "BRANCH_ALREADY_EXISTS"
+
+
+class BranchNotFoundError(BranchError):
+    code = "BRANCH_NOT_FOUND"
+
+
+class InvalidBranchError(BranchError):
+    code = "INVALID_BRANCH"
 
 
 @dataclass(frozen=True)
@@ -211,6 +241,7 @@ class ScheduleSnapshot:
     reservations: Dict[str, Reservation]
     drive_slots: Dict[Tuple[str, int], str]
     controller_usage: Dict[Tuple[str, int], int]
+    device_values: Dict[str, str] = field(default_factory=dict)
 
 
 class ReadTransaction:
@@ -306,6 +337,22 @@ class ReadTransaction:
             },
         }
 
+    # ------------------------------------------------------------------
+    # Device state visible at the same commit point
+    # ------------------------------------------------------------------
+    def get_device(self, key: str) -> Optional[str]:
+        """Return a ``device/`` value fixed when this transaction opened."""
+        self._ensure_open()
+        if not isinstance(key, str) or not key.startswith(DEVICE_PREFIX):
+            raise InvalidBranchError(
+                f"device reads only cover {DEVICE_PREFIX!r} keys",
+                details={"key": key},
+            )
+        return self._snapshot.device_values.get(key)
+
+    device_get = get_device
+    get_device_state = get_device
+
     def close(self) -> None:
         self._closed = True
 
@@ -314,6 +361,322 @@ class ReadTransaction:
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self.close()
+
+
+class DeviceBranch:
+    """A named rehearsal branch for ``device/`` state inside one library.
+
+    A branch covers exactly the ordinary string keys beneath
+    :data:`DEVICE_PREFIX`.  Its baseline is the parent's committed device
+    state at creation time.  The baseline is stored as a reference to the
+    parent's immutable SSTables, so creating a branch copies no values at all.
+    A branch's own writes, plus any value that must be frozen because the
+    parent later overwrote it, live in a private LSM store below the library.
+
+    Reads overlay, from highest to lowest precedence: branch writes, frozen
+    baseline values, frozen "absent" markers, and the parent's baseline
+    SSTables.  Every layer is immutable, so a write in one view can never
+    change another view.
+    """
+
+    OWN_PREFIX = "own:"
+    FROZEN_PREFIX = "frz:"
+    ABSENT_PREFIX = "abs:"
+
+    def __init__(
+        self,
+        parent: "TapeScheduler",
+        name: str,
+        directory: Path,
+        *,
+        baseline_segments: Sequence[str],
+        threshold: int = 64 * 1024,
+        fault_point: Optional[str] = None,
+    ) -> None:
+        self.parent = parent
+        self.name = name
+        self.directory = directory
+        self.threshold = threshold
+        self.fault_point = fault_point
+        self._lock = threading.RLock()
+        self._closed = False
+        self._baseline_segments: List[str] = list(baseline_segments)
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        # A branch directory is committed with a single atomic rename.  Any
+        # staging directory left by an interrupted creation is not a branch.
+        for leftover in self.directory.glob(".*.tmp"):
+            shutil.rmtree(leftover, ignore_errors=True)
+        self.store = LSMStore(
+            self.directory,
+            threshold=threshold,
+            fault_point=fault_point,
+        )
+        self._state_path = self.directory / "branch.json"
+
+    # -- persistence ---------------------------------------------------
+    def _write_state_locked(self) -> None:
+        state = {
+            "version": 1,
+            "name": self.name,
+            "baseline_segments": list(self._baseline_segments),
+        }
+        tmp_path = self._state_path.with_name(self._state_path.name + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, ensure_ascii=False, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, self._state_path)
+        _fsync_directory(self.directory)
+
+    # -- baseline maintenance (parent holds its device lock) -----------
+    def _replace_baseline_segments(self, mapping: Mapping[str, str]) -> bool:
+        with self._lock:
+            changed = False
+            replaced: List[str] = []
+            for name in self._baseline_segments:
+                new_name = mapping.get(name, name)
+                if new_name != name:
+                    changed = True
+                replaced.append(new_name)
+            if not changed:
+                return False
+            # Several baseline files can collapse into one merged file.  Keep
+            # the *last* occurrence: the merged file's recency equals the
+            # newest file it replaced, so oldest-to-newest order is preserved.
+            replacement: List[str] = []
+            for index, name in enumerate(replaced):
+                if name in replaced[index + 1:]:
+                    continue
+                replacement.append(name)
+            self._baseline_segments = replacement
+            self._write_state_locked()
+            return True
+
+    def _freeze(self, key: str, value: Optional[str]) -> None:
+        """Remember a parent value as it was when this branch was created."""
+        with self._lock:
+            if self.store.get(self.OWN_PREFIX + key) is not None:
+                # A branch write already shadows the parent permanently.
+                return
+            if self.store.get(self.FROZEN_PREFIX + key) is not None:
+                return
+            if self.store.get(self.ABSENT_PREFIX + key) is not None:
+                return
+            if value is None:
+                self.store.put(self.ABSENT_PREFIX + key, "1")
+            else:
+                self.store.put(self.FROZEN_PREFIX + key, value)
+
+    # -- key scope -----------------------------------------------------
+    @staticmethod
+    def _check_key(key: str) -> None:
+        if not isinstance(key, str):
+            raise InvalidBranchError("device keys must be strings")
+        if not key.startswith(DEVICE_PREFIX):
+            raise InvalidBranchError(
+                f"device branch only covers keys starting with {DEVICE_PREFIX!r}",
+                details={"key": key},
+            )
+
+    def _ensure_open(self) -> None:
+        if self._closed or self.parent._closed:
+            raise BranchError(f"device branch {self.name!r} is closed")
+
+    # -- public API ----------------------------------------------------
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def baseline_segments(self) -> List[str]:
+        with self._lock:
+            return list(self._baseline_segments)
+
+    def get(self, key: str) -> Optional[str]:
+        """Read one device key from this branch's isolated view.
+
+        Branch reads take only the branch lock.  A parent merge swaps baseline
+        segments under that same lock before deleting any old file, so reads
+        remain correct (and non-blocking) even while merge I/O is paused.
+        """
+        self._check_key(key)
+        with self._lock:
+            self._ensure_open()
+            value = self.store.get(self.OWN_PREFIX + key)
+            if value is not None:
+                return value
+            value = self.store.get(self.FROZEN_PREFIX + key)
+            if value is not None:
+                return value
+            if self.store.get(self.ABSENT_PREFIX + key) is not None:
+                return None
+            return self.parent.store.get_from_segments(
+                key, self._baseline_segments
+            )
+
+    def put(self, key: str, value: str) -> None:
+        """Write one device key to this branch only."""
+        self._check_key(key)
+        if not isinstance(value, str):
+            raise InvalidBranchError("device values must be strings")
+        with self._lock:
+            self._ensure_open()
+            self.store.put(self.OWN_PREFIX + key, value)
+
+    set = put
+    write = put
+    db_set = put
+    put_kv = put
+    db_get = get
+    get_kv = get
+    read = get
+
+    def _view_locked(self, prefix: str) -> Dict[str, str]:
+        result = self.parent.store.segment_view(
+            self._baseline_segments, prefix
+        )
+        for key, value in self.store.scan_prefix(self.FROZEN_PREFIX).items():
+            result[key[len(self.FROZEN_PREFIX):]] = value
+        for key in self.store.scan_prefix(self.ABSENT_PREFIX):
+            result.pop(key[len(self.ABSENT_PREFIX):], None)
+        for key, value in self.store.scan_prefix(self.OWN_PREFIX).items():
+            result[key[len(self.OWN_PREFIX):]] = value
+        return result
+
+    def scan(self, prefix: str = DEVICE_PREFIX) -> Dict[str, str]:
+        """Return this complete device view as of one committed point."""
+        self._check_key(prefix)
+        with self._lock:
+            self._ensure_open()
+            return self._view_locked(prefix)
+
+    def begin_read_transaction(self) -> "DeviceReadTransaction":
+        """Open a read-only transaction fixed at this branch's commit point."""
+        with self._lock:
+            self._ensure_open()
+            snapshot = self._view_locked(DEVICE_PREFIX)
+        return DeviceReadTransaction(DeviceSnapshot(self.name, snapshot))
+
+    read_transaction = begin_read_transaction
+    open_read_transaction = begin_read_transaction
+    begin_read_only_transaction = begin_read_transaction
+    open_read_only_transaction = begin_read_transaction
+    begin_snapshot = begin_read_transaction
+    open_snapshot = begin_read_transaction
+    snapshot = begin_read_transaction
+
+    def flush(self) -> None:
+        with self._lock:
+            self._ensure_open()
+            self.store.flush(force=True)
+
+    def compact(
+        self,
+        *,
+        gate: Optional[MergeGate] = None,
+        io_hook: Optional[Any] = None,
+        crash_point: Optional[str] = None,
+    ) -> Optional[str]:
+        with self._lock:
+            self._ensure_open()
+            return self.store.merge_segments(
+                gate=gate, io_hook=io_hook, crash_point=crash_point
+            )
+
+    merge = compact
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            info = self.store.stats()
+        info["branch"] = self.name
+        info["baseline_segments"] = list(self._baseline_segments)
+        return info
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._write_state_locked()
+            self.store.close()
+            self._closed = True
+
+    def __enter__(self) -> "DeviceBranch":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
+
+
+@dataclass(frozen=True)
+class DeviceSnapshot:
+    name: str
+    values: Dict[str, str]
+
+
+class DeviceReadTransaction:
+    """Immutable multi-key device snapshot for the main library or a branch."""
+
+    def __init__(self, snapshot: DeviceSnapshot):
+        self._snapshot = snapshot
+        self._closed = False
+
+    @property
+    def branch_name(self) -> str:
+        return self._snapshot.name
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise TransactionClosedError("read transaction is closed")
+
+    def get(self, key: str) -> Optional[str]:
+        self._ensure_open()
+        if not isinstance(key, str) or not key.startswith(DEVICE_PREFIX):
+            raise InvalidBranchError(
+                f"device read transactions only cover {DEVICE_PREFIX!r} keys",
+                details={"key": key},
+            )
+        return self._snapshot.values.get(key)
+
+    db_get = get
+    get_kv = get
+    read = get
+
+    def get_many(self, keys: Sequence[str]) -> Dict[str, Optional[str]]:
+        self._ensure_open()
+        return {key: self.get(key) for key in keys}
+
+    read_many = get_many
+
+    def snapshot_dict(self) -> Dict[str, str]:
+        self._ensure_open()
+        return dict(self._snapshot.values)
+
+    def close(self) -> None:
+        self._closed = True
+
+    def __enter__(self) -> "DeviceReadTransaction":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
+
+
+def _fsync_directory(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class TapeScheduler:
@@ -330,6 +693,7 @@ class TapeScheduler:
         capacity_mbps: Optional[Union[int, str]] = None,
         drive_ids: Optional[Union[Sequence[Union[str, int]], str, int]] = None,
         lsm_threshold: int = 256 * 1024,
+        branch_threshold: Optional[int] = None,
         fault_point: Optional[str] = None,
         store: Optional[LSMStore] = None,
     ) -> None:
@@ -352,6 +716,19 @@ class TapeScheduler:
         self.reservations: Dict[str, Reservation] = {}
         self.drive_slots: Dict[Tuple[str, int], str] = {}
         self.controller_usage: Dict[Tuple[str, int], int] = {}
+
+        # Device-state rehearsal branches live beside the main store inside the
+        # same library directory.  A dedicated lock serializes branch
+        # creation, reads, and parent-write baseline freezing.
+        self._device_lock = threading.RLock()
+        self._branches_dir = self.directory / BRANCHES_DIRECTORY
+        self._branches: Dict[str, DeviceBranch] = {}
+        self._baseline_refs: Dict[str, set[str]] = {}
+        self._branch_threshold = (
+            int(branch_threshold) if branch_threshold is not None else 64 * 1024
+        )
+        self._fault_point = fault_point
+        self._load_branches_locked()
 
         self._load_committed_state()
 
@@ -1020,14 +1397,20 @@ class TapeScheduler:
     # Read-only snapshots / transactions
     # ------------------------------------------------------------------
     def begin_read_transaction(self) -> ReadTransaction:
-        with self._lock:
-            snapshot = ScheduleSnapshot(
-                version=self._version,
-                config=copy.deepcopy(self.config),
-                reservations=dict(self.reservations),
-                drive_slots=dict(self.drive_slots),
-                controller_usage=dict(self.controller_usage),
-            )
+        # Capture both scheduling state and the device memtable/segments under
+        # the device lock.  No flush is needed: the device snapshot is the
+        # committed memtable overlay on the immutable segments.
+        with self._device_lock:
+            device_values = self.store.scan_prefix(DEVICE_PREFIX)
+            with self._lock:
+                snapshot = ScheduleSnapshot(
+                    version=self._version,
+                    config=copy.deepcopy(self.config),
+                    reservations=dict(self.reservations),
+                    drive_slots=dict(self.drive_slots),
+                    controller_usage=dict(self.controller_usage),
+                    device_values=device_values,
+                )
         return ReadTransaction(snapshot)
 
     read_transaction = begin_read_transaction
@@ -1043,19 +1426,258 @@ class TapeScheduler:
     open_snapshot = begin_read_transaction
 
     # ------------------------------------------------------------------
+    # Device-state rehearsal branches
+    # ------------------------------------------------------------------
+    def _branch_directory(self, name: str) -> Path:
+        return self._branches_dir / _url_quote(name, safe="")
+
+    def _load_branches_locked(self) -> None:
+        self._branches_dir.mkdir(parents=True, exist_ok=True)
+        # A previous interrupted branch creation may have left a staging dir.
+        for leftover in self._branches_dir.glob(".*.tmp"):
+            shutil.rmtree(leftover, ignore_errors=True)
+        self._branches = {}
+        self._baseline_refs = {}
+        for entry in sorted(self._branches_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            state_path = entry / "branch.json"
+            try:
+                with open(state_path, "r", encoding="utf-8") as handle:
+                    state = json.load(handle)
+                name = str(state["name"])
+                baseline = [str(item) for item in state.get("baseline_segments", [])]
+            except (OSError, ValueError, TypeError, KeyError):
+                # An incomplete creation (no committed branch.json) does not
+                # produce a visible branch; leave it untouched for inspection.
+                continue
+            branch = DeviceBranch(
+                self,
+                name,
+                entry,
+                baseline_segments=baseline,
+                threshold=self._branch_threshold,
+                fault_point=self._fault_point,
+            )
+            self._branches[name] = branch
+            self._baseline_refs[name] = set(baseline)
+        for name, segments in self._baseline_refs.items():
+            self.store.protect_segments(segments)
+
+    def create_device_branch(self, name: Union[str, int]) -> DeviceBranch:
+        """Create a named branch of committed ``device/`` state.
+
+        The branch sees every ``device/`` value committed in the main library
+        at this point, including values written before branch support was
+        enabled.  Creating a name that already exists fails and leaves the
+        existing branch unchanged.  Branches are only created from the main
+        library, never from another branch.
+        """
+        branch_name = _branch_name(name)
+        with self._device_lock:
+            self._ensure_open()
+            if branch_name in self._branches:
+                existing = self._branches[branch_name]
+                if existing.closed:
+                    self._reopen_branch(branch_name)
+                raise DuplicateBranchError(
+                    f"device branch {branch_name!r} already exists",
+                    details={"branch": branch_name},
+                )
+            directory = self._branch_directory(branch_name)
+            state_path = directory / "branch.json"
+            if state_path.exists():
+                # A committed branch directory always wins over a stale handle.
+                raise DuplicateBranchError(
+                    f"device branch {branch_name!r} already exists",
+                    details={"branch": branch_name},
+                )
+            if directory.exists():
+                # An interrupted creation without branch.json never produced a
+                # visible branch.  Clear it so this attempt starts cleanly.
+                shutil.rmtree(directory, ignore_errors=True)
+
+            with self.store._lock:
+                # Flush first so the baseline covers every committed value,
+                # including device values written before branch support was
+                # enabled and still resident in the WAL-backed memtable.
+                self.store.flush(force=True)
+                # Snapshot live segments and protect them in the same critical
+                # section a merge uses to commit, so no file can disappear
+                # between being listed and being protected.
+                baseline_segments = self.store.capture_protected_segments()
+
+            staging = directory.with_name(f".{directory.name}.tmp")
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True)
+            branch = DeviceBranch(
+                self,
+                branch_name,
+                staging,
+                baseline_segments=baseline_segments,
+                threshold=self._branch_threshold,
+                fault_point=self._fault_point,
+            )
+            # Fsync the branch's WAL files before the rename makes the branch
+            # visible; branch.json is written last in its own directory.
+            branch.store.close()
+            branch._write_state_locked()
+            _fsync_directory(staging)
+            os.replace(staging, directory)
+            _fsync_directory(self._branches_dir)
+
+            branch = DeviceBranch(
+                self,
+                branch_name,
+                directory,
+                baseline_segments=baseline_segments,
+                threshold=self._branch_threshold,
+                fault_point=self._fault_point,
+            )
+            self._branches[branch_name] = branch
+            self._baseline_refs[branch_name] = set(baseline_segments)
+            return branch
+
+    create_branch = create_device_branch
+    create_rehearsal_branch = create_device_branch
+    branch = create_device_branch
+    open_branch = create_device_branch
+    fork_device_branch = create_device_branch
+
+    def _reopen_branch(self, name: str) -> DeviceBranch:
+        """Replace a closed handle with one bound to the same directory."""
+        existing = self._branches[name]
+        branch = DeviceBranch(
+            self,
+            name,
+            existing.directory,
+            baseline_segments=existing.baseline_segments,
+            threshold=self._branch_threshold,
+            fault_point=self._fault_point,
+        )
+        self._branches[name] = branch
+        return branch
+
+    def get_device_branch(self, name: Union[str, int]) -> DeviceBranch:
+        """Return a branch by name, failing if it was never created."""
+        branch_name = _branch_name(name)
+        with self._device_lock:
+            self._ensure_open()
+            branch = self._branches.get(branch_name)
+            if branch is None:
+                raise BranchNotFoundError(
+                    f"device branch {branch_name!r} does not exist",
+                    details={"branch": branch_name},
+                )
+            if branch.closed:
+                for segments in self._baseline_refs.get(branch_name, set()):
+                    self.store.protect_segments([segments])
+                branch = self._reopen_branch(branch_name)
+            return branch
+
+    get_branch = get_device_branch
+    open_device_branch = get_device_branch
+    use_branch = get_device_branch
+    device_branch = get_device_branch
+
+    def list_device_branches(self) -> List[str]:
+        with self._device_lock:
+            return sorted(self._branches)
+
+    list_branches = list_device_branches
+    branch_names = list_device_branches
+
+    def has_device_branch(self, name: Union[str, int]) -> bool:
+        with self._device_lock:
+            return _branch_name(name) in self._branches
+
+    branch_exists = has_device_branch
+
+    def delete_device_branch(self, name: Union[str, int]) -> bool:
+        """Remove a branch and release baseline files no other branch needs."""
+        branch_name = _branch_name(name)
+        with self._device_lock:
+            self._ensure_open()
+            branch = self._branches.pop(branch_name, None)
+            if branch is None:
+                raise BranchNotFoundError(
+                    f"device branch {branch_name!r} does not exist",
+                    details={"branch": branch_name},
+                )
+            segment_refs = self._baseline_refs.pop(branch_name, set())
+            branch.close()
+            shutil.rmtree(branch.directory, ignore_errors=True)
+            still_referenced: set[str] = set()
+            for segments in self._baseline_refs.values():
+                still_referenced.update(segments)
+            released = segment_refs - still_referenced
+            self.store.release_segments(released)
+            self.store.release_unprotected_segments()
+            return True
+
+    drop_device_branch = delete_device_branch
+    remove_device_branch = delete_device_branch
+    delete_branch = delete_device_branch
+
+    def begin_device_read_transaction(self) -> DeviceReadTransaction:
+        """Open a read-only transaction over the main library's device state.
+
+        The snapshot is fixed at open time.  Values are served from the
+        committed memtable and immutable segments, so a later parent overwrite
+        cannot change it.  The main store is flushed first so branch-visible
+        baseline files stay complete; the flush is a normal committed point.
+        """
+        with self._device_lock:
+            self._ensure_open()
+            self.store.flush(force=True)
+            values = self.store.scan_prefix(DEVICE_PREFIX)
+        return DeviceReadTransaction(DeviceSnapshot("", values))
+
+    begin_main_read_transaction = begin_device_read_transaction
+    begin_device_snapshot = begin_device_read_transaction
+    open_device_read_transaction = begin_device_read_transaction
+    device_read_transaction = begin_device_read_transaction
+
+    # ------------------------------------------------------------------
     # Same LSM library also exposes ordinary single-key operations.
     # ------------------------------------------------------------------
     def db_set(self, key: str, value: str) -> None:
+        if isinstance(key, str) and key.startswith(DEVICE_PREFIX):
+            with self._device_lock:
+                self._freeze_device_baselines(key)
+                self.store.put(key, value)
+            return
         self.store.put(key, value)
 
     def db_get(self, key: str) -> Optional[str]:
         return self.store.get(key)
 
     def put_kv(self, key: str, value: str) -> None:
-        self.store.put(key, value)
+        self.db_set(key, value)
 
     def get_kv(self, key: str) -> Optional[str]:
         return self.store.get(key)
+
+    def _freeze_device_baselines(self, key: str) -> None:
+        """Freeze ``key``'s current committed value into every live branch.
+
+        Called under ``_device_lock`` immediately before the main library
+        overwrites a device key.  The first freeze per key records exactly the
+        value visible when the branch was created; later parent writes cannot
+        disturb it again.  Closed branch handles are reopened so a parent
+        overwrite never bypasses a branch's baseline, even if the caller held
+        no branch handle at that moment.
+        """
+        value = self.store.get(key)
+        for branch_name in list(self._branches):
+            with self._device_lock:
+                branch = self._branches.get(branch_name)
+                if branch is None:
+                    continue
+                if branch.closed:
+                    branch = self._reopen_branch(branch_name)
+            branch._freeze(key, value)
 
     def flush(self) -> Optional[str]:
         return self.store.flush(force=True)
@@ -1068,14 +1690,66 @@ class TapeScheduler:
         io_hook: Optional[Any] = None,
         crash_point: Optional[str] = None,
     ) -> Optional[str]:
-        return self.store.merge_segments(
-            segment_names,
-            gate=gate,
-            io_hook=io_hook,
-            crash_point=crash_point,
-        )
+        with self._device_lock:
+            # Flush so the merge sees one stable, complete set of segments.
+            self.store.flush(force=True)
+            merged = self.store.merge_segments(
+                segment_names,
+                gate=gate,
+                io_hook=io_hook,
+                crash_point=crash_point,
+            )
+            if merged is not None:
+                self._remap_branch_baselines_locked(merged)
+            return merged
 
     merge = compact
+
+    def _remap_branch_baselines(self) -> None:
+        with self._device_lock:
+            self._remap_branch_baselines_locked(None)
+
+    def _remap_branch_baselines_locked(self, merged_name: Optional[str]) -> None:
+        """Point branch baselines at merged segments instead of removed ones.
+
+        The main store keeps every baseline file alive until this remap, so
+        the new segment (containing the same committed values) is already
+        complete.  Unreferenced old files are removed only afterwards.
+        """
+        live = self.store.segment_names()
+        if not live:
+            return
+        live_set = set(live)
+        if merged_name is None:
+            # Recovery after an interrupted merge: any referenced segment
+            # that is no longer live was incorporated into the newest one.
+            merged_name = live[-1]
+        changed: set[str] = set()
+        for branch_name, segments in list(self._baseline_refs.items()):
+            branch = self._branches.get(branch_name)
+            if branch is None:
+                continue
+            if branch.closed:
+                branch = self._reopen_branch(branch_name)
+            mapping: Dict[str, str] = {}
+            for segment in segments:
+                if segment not in live_set:
+                    mapping[segment] = merged_name
+            if not mapping:
+                continue
+            if branch._replace_baseline_segments(mapping):
+                changed.update(mapping)
+                # A partial merge may leave both the merged file and some
+                # untouched baseline files.  Only release references that are
+                # no longer needed by any branch's new baseline.
+                self._baseline_refs[branch_name] = set(
+                    branch.baseline_segments
+                )
+        for segments in self._baseline_refs.values():
+            changed -= segments
+        if changed:
+            self.store.release_segments(changed)
+        self.store.release_unprotected_segments()
 
     def start_compaction(
         self,
@@ -1085,17 +1759,68 @@ class TapeScheduler:
         io_hook: Optional[Any] = None,
         crash_point: Optional[str] = None,
     ) -> Tuple[threading.Thread, MergeGate]:
-        return self.store.start_merge(
+        """Start a background merge and retarget branch baselines afterwards.
+
+        The merge itself runs without the device lock, so branch reads and
+        writes continue while its disk I/O is paused.  The remap at the end
+        briefly takes the lock, exactly as a foreground merge does.  A
+        branch's own ``compact`` merges only its private store and never
+        touches main-library baseline files, so it needs no remap.
+        """
+        gate = gate or MergeGate()
+        worker = threading.Thread(
+            target=self._background_merge,
+            args=(segment_names,),
+            kwargs={
+                "gate": gate,
+                "io_hook": io_hook,
+                "crash_point": crash_point,
+            },
+            name="tape-lsm-merge",
+            daemon=True,
+        )
+        worker.start()
+        return worker, gate
+
+    def _background_merge(
+        self,
+        segment_names: Optional[Sequence[str]],
+        *,
+        gate: MergeGate,
+        io_hook: Optional[Any],
+        crash_point: Optional[str],
+    ) -> Optional[str]:
+        merged = self.store.merge_segments(
             segment_names,
             gate=gate,
             io_hook=io_hook,
             crash_point=crash_point,
         )
+        if merged is not None:
+            with self._device_lock:
+                self._remap_branch_baselines_locked(merged)
+        return merged
+
+    def exclusive_device_transaction(self) -> threading.RLock:
+        """Return the lock that makes a multi-write device update atomic.
+
+        ``with db.exclusive_device_transaction(): db.db_set(...); db.db_set(...)``
+        prevents branch creation, branch reads, and other exclusive writers
+        from observing the middle of the update.
+        """
+        return self._device_lock
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise TapeSchedulerError("scheduler is closed")
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
+            with self._device_lock:
+                for branch in self._branches.values():
+                    branch.close()
             self.store.close()
             self._closed = True
 
@@ -1115,6 +1840,24 @@ ArchiveScheduler = TapeScheduler
 # ----------------------------------------------------------------------
 # Argument normalization helpers
 # ----------------------------------------------------------------------
+def _branch_name(value: Union[str, int, None]) -> str:
+    if value is None:
+        raise InvalidBranchError("branch name is required")
+    if isinstance(value, bool):
+        raise InvalidBranchError("branch name must be a string or integer")
+    if isinstance(value, int):
+        text = str(value)
+    else:
+        text = str(value)
+    if not text:
+        raise InvalidBranchError("branch name must be non-empty")
+    if text in {".", ".."} or "/" in text or "\\" in text or "\x00" in text:
+        raise InvalidBranchError(
+            "branch name may not contain path separators", details={"branch": text}
+        )
+    return text
+
+
 def _identifier(value: Union[str, int, None], name: str = "identifier") -> str:
     if value is None:
         raise InvalidReservationError(f"{name} is required")

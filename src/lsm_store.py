@@ -77,6 +77,10 @@ class WriteAheadLog:
         """
         frame = self._frame(payload)
         with self._lock:
+            # Never append behind a torn tail.  If a previous process died
+            # mid-frame, new bytes could otherwise complete that old frame and
+            # resurrect a write that was never acknowledged.
+            self._discard_torn_tail_locked()
             if self.fault_point == FAULT_WAL_PARTIAL:
                 partial = frame[: max(1, len(frame) // 2)]
                 self._stream.write(partial)
@@ -85,6 +89,21 @@ class WriteAheadLog:
                 os._exit(CRASH_EXIT_CODE)
 
             self._stream.write(frame)
+            self._stream.flush()
+            os.fsync(self._stream.fileno())
+
+    def _discard_torn_tail_locked(self) -> None:
+        try:
+            self._stream.flush()
+            size = self._stream.seek(0, os.SEEK_END)
+        except (OSError, ValueError):
+            return
+        if size <= 0:
+            return
+        _, valid_end = self.recover()
+        if valid_end != size:
+            self._stream.seek(valid_end)
+            self._stream.truncate(valid_end)
             self._stream.flush()
             os.fsync(self._stream.fileno())
 
@@ -210,9 +229,16 @@ class LSMStore:
         self._segments: List[str] = []
         self._segment_seq = 0
         self._closed = False
+        # Segment files referenced by a branch baseline must never be removed:
+        # branches read those immutable files directly instead of copying them.
+        self._protected_segments: set[str] = set()
 
         self._manifest_path = self.directory / self.MANIFEST_NAME
         self.wal = WriteAheadLog(self.directory / self.WAL_NAME, fault_point)
+        # Segment files are immutable, so their parsed contents can be cached.
+        # Values are shared string objects; this keeps repeated point reads of
+        # large values cheap without changing on-disk representation.
+        self._segment_cache: Dict[str, Dict[str, str]] = {}
 
         self._load_manifest()
         self._replay_wal()
@@ -280,6 +306,11 @@ class LSMStore:
         self._segment_seq += 1
         return f"{self.SEGMENT_PREFIX}{self._segment_seq:06d}{self.SEGMENT_SUFFIX}"
 
+    def reserve_segment_name(self, name: str) -> None:
+        """Advance the sequence past ``name`` so it is never reused."""
+        with self._lock:
+            self._segment_seq = max(self._segment_seq, self._segment_number(name))
+
     # ------------------------------------------------------------------
     # Ordinary key/value API
     # ------------------------------------------------------------------
@@ -319,10 +350,35 @@ class LSMStore:
 
         # Newest segment is at the end of the oldest-to-newest list.
         for name in reversed(segment_names):
-            value = self._read_key_from_segment(key, self.directory / name)
+            value = self._read_key_from_segment(key, name)
             if value is not None:
                 return value
         return None
+
+    def _segment_records(self, name: str) -> Dict[str, str]:
+        """Return the parsed records of one immutable segment, cached."""
+        with self._lock:
+            cached = self._segment_cache.get(name)
+        if cached is not None:
+            return cached
+        records: Dict[str, str] = {}
+        path = self.directory / name
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    record = json.loads(line)
+                    records[record["k"]] = record["v"]
+        except FileNotFoundError:
+            records = {}
+        with self._lock:
+            self._segment_cache[name] = records
+        return records
+
+    def _read_key_from_segment(self, key: str, name: str) -> Optional[str]:
+        return self._segment_records(name).get(key)
 
     def scan_prefix(self, prefix: str) -> Dict[str, str]:
         """Return the latest value for every key with ``prefix``."""
@@ -334,34 +390,89 @@ class LSMStore:
             segment_names = list(self._segments)
 
         for name in reversed(segment_names):
-            path = self.directory / name
-            try:
-                with open(path, "r", encoding="utf-8") as handle:
-                    for line in handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        record = json.loads(line)
-                        key = record["k"]
-                        if key.startswith(prefix) and key not in result:
-                            result[key] = record["v"]
-            except FileNotFoundError:
-                continue
+            for key, value in self._segment_records(name).items():
+                if key.startswith(prefix) and key not in result:
+                    result[key] = value
         return result
 
-    @staticmethod
-    def _read_key_from_segment(key: str, path: Path) -> Optional[str]:
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                for line in handle:
-                    if not line.strip():
-                        continue
-                    record = json.loads(line)
-                    if record.get("k") == key:
-                        return record.get("v")
-        except FileNotFoundError:
-            return None
+    # ------------------------------------------------------------------
+    # Historical reads and baselines
+    # ------------------------------------------------------------------
+    def get_from_segments(
+        self, key: str, names: Sequence[str]
+    ) -> Optional[str]:
+        """Look up one key in a fixed oldest-to-newest segment list.
+
+        The caller must hold the segment list stable (a branch does so under
+        its own lock) because a concurrent merge may otherwise replace it.
+        """
+        for name in reversed(list(names)):
+            value = self._read_key_from_segment(key, name)
+            if value is not None:
+                return value
         return None
+
+    def protect_segments(self, names: Iterable[str]) -> None:
+        """Keep the given immutable segment files from being deleted."""
+        with self._lock:
+            self._protected_segments.update(names)
+
+    def capture_protected_segments(self) -> List[str]:
+        """Atomically snapshot live segments and protect them from deletion.
+
+        A merge may commit and unlink superseded files at any time.  Taking
+        the list and the protection under one lock means the caller either
+        sees the post-commit list (safe) or protects files the merge will then
+        leave on disk.
+        """
+        with self._lock:
+            names = list(self._segments)
+            self._protected_segments.update(names)
+            return names
+
+    def release_segments(self, names: Iterable[str]) -> None:
+        """Allow removal of segments no live branch baseline references."""
+        with self._lock:
+            for name in names:
+                self._protected_segments.discard(name)
+
+    def release_unprotected_segments(self) -> List[str]:
+        """Delete superseded segment files no branch baseline reads.
+
+        Returns the file names actually removed.  The live segment list and
+        manifest are untouched; only files already dropped by a merge are
+        eligible.
+        """
+        with self._lock:
+            live = set(self._segments)
+            protected = set(self._protected_segments)
+            removed: List[str] = []
+            for path in self.directory.glob(
+                f"{self.SEGMENT_PREFIX}*{self.SEGMENT_SUFFIX}"
+            ):
+                name = path.name
+                if name in live or name in protected:
+                    continue
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+                self._segment_cache.pop(name, None)
+                removed.append(name)
+            return removed
+
+    def segment_view(
+        self, names: Sequence[str], prefix: str
+    ) -> Dict[str, str]:
+        """Read a historical view of ``prefix`` keys from immutable segments."""
+        result: Dict[str, str] = {}
+        for name in reversed(list(names)):
+            for key, value in self._segment_records(name).items():
+                if key.startswith(prefix) and key not in result:
+                    result[key] = value
+        return result
 
     def __contains__(self, key: str) -> bool:
         return self.get(key) is not None
@@ -533,7 +644,13 @@ class LSMStore:
             self._segments = replacement
             self._write_manifest_locked()
 
+        with self._lock:
+            protected_after_commit = set(self._protected_segments)
         for name in selected:
+            if name in protected_after_commit:
+                # A branch baseline still reads this immutable file directly.
+                # It stays on disk until the branch is deleted.
+                continue
             try:
                 (self.directory / name).unlink()
             except FileNotFoundError:
