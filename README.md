@@ -114,3 +114,82 @@ Unnittest is a bit basic and the tests contain a lot of redundancy. It would be 
 ### IO connections
 
 The append only log requires that every write to the memtable automatically be added to a write-ahead-log on disk. In a naive approach, this involves opening a new file IO stream for each write, which is extremely expensive and seriously detracts from the performance of the database. Even when using a single file stream pointer, I've noticed that the write benchmarks take a significant hit. It would be good to see if there isn't any other way to speed this operation up, or at least take the load of a writes by spawning another thread.
+
+## Tape transcription scheduler
+
+The repository also contains the acceptance-oriented tape scheduling layer required by the archive scenario:
+
+- `src/lsm_store.py`: a dependency-free, thread-safe LSM key-value store with a checksummed framed WAL, sorted memtable, atomic SSTable flushes, manifest recovery, and streaming merge/compaction.
+- `src/tape_scheduler.py`: the transactional reservation/cancellation service and immutable read transactions.
+- `test/tape_scheduler_acceptance.py`: the complete acceptance suite, including concurrent capacity races, snapshot isolation, paused merge I/O, and subprocess crash recovery.
+- `test/tape_crash_worker.py`: deterministic child-process crash points for partial WAL writes, complete-but-unanswered WAL records, and interrupted merges.
+
+The scheduler stores each whole booking as one LSM key (`tape:reservation:<id>`). Its WAL frame therefore contains all contiguous slots and the bandwidth in one durable record. Constraint validation and state publication happen under one process-wide commit lock, so concurrent bookings are serialized and the controller/drive checks are atomic.
+
+### Basic API
+
+```python
+from src.tape_scheduler import TapeScheduler
+
+db = TapeScheduler("/var/lib/tape-archive")
+db.configure_controller(
+    "C1",
+    capacity_mbps=400,
+    drive_ids=["D1", "D2"],
+)
+
+# One integer slot, or a contiguous range, plus positive integer bandwidth.
+result = db.reserve("BOOK-001", "D1", start_slot=4, end_slot=4, bandwidth=250)
+if result.accepted:
+    booking = result.reservation
+else:
+    # Codes include DUPLICATE_RESERVATION_ID, DRIVE_OCCUPIED,
+    # BANDWIDTH_INSUFFICIENT, UNKNOWN_DRIVE, and INVALID_ARGUMENT.
+    print(result.code, result.details)
+
+# Equivalent positional forms:
+db.reserve("BOOK-002", "D2", 4, 250)
+db.reserve("BOOK-003", "D1", [7, 8, 9], 100)
+db.reserve("BOOK-004", "D2", 7, 9, 100)
+
+# A read transaction is bound to the committed state at open time.
+tx = db.begin_read_transaction()
+print(tx.reservation_status("BOOK-001"))      # "active" / "cancelled" / None
+print(tx.controller_bandwidth("C1", 4))       # reserved MB/s at slot 4
+tx.close()
+
+db.cancel("BOOK-001")
+db.close()
+```
+
+`reserve(..., strict=True)` raises `DuplicateReservationError`, `DriveOccupiedError`, or `BandwidthExceededError`; the default result object is preferred for acceptance checks because it preserves the distinct rejection codes. ID records are retained forever, including cancelled IDs, and a used ID can never create a new booking.
+
+The original `LSMTree.db_set`/`db_get` API remains available and its tests pass. The Bloom filter and append log now include small standard-library fallbacks so the scheduler and tests can run even when the declared `mmh3`/`bitarray` packages are not installed.
+
+### Acceptance verification
+
+Run the full tape acceptance suite directly:
+
+```bash
+python3 -I test/tape_scheduler_acceptance.py
+```
+
+Or run it with unittest alongside the original suites:
+
+```bash
+PYTHONPATH=/workspace python3 -m unittest \
+  test.tape_scheduler_acceptance \
+  test.lsm_tree_tests \
+  test.bloom_filter_tests \
+  test.red_black_tree_tests \
+  test.append_log_tests
+```
+
+The crash tests launch child processes and verify that:
+
+- a partially written WAL frame is discarded and reserves nothing;
+- a complete WAL record written before acknowledgement is recovered as one whole booking;
+- an interrupted merge leaves the previous segments and confirmed state usable;
+- configuration, confirmed bookings, cancellations, and ordinary key/value data survive reopening; and
+- new bookings and merges work after recovery.
+
