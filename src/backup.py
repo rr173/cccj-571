@@ -410,6 +410,10 @@ class BackupManager:
             return digest
 
         main_manifest = self._copy_store(snapshot["main"], add_object)
+        groups_hash = None
+        if snapshot["main"].get("groups_bytes") is not None:
+            groups_hash = add_object(snapshot["main"]["groups_bytes"])
+        main_manifest["groups"] = groups_hash
         branches: List[Dict[str, Any]] = []
         for branch_snapshot in snapshot["branches"]:
             branch_manifest = self._copy_store(branch_snapshot["store"], add_object)
@@ -516,6 +520,12 @@ class BackupManager:
 
         try:
             self._restore_store(target, manifest["main"])
+            groups_hash = manifest["main"].get("groups")
+            if groups_hash:
+                _atomic_write_bytes(
+                    target / "groups.json",
+                    self.read_object(groups_hash),
+                )
             branches_dir = target / "device-branches"
             for branch in manifest.get("branches", []):
                 branch_dir = branches_dir / branch["dir"]
@@ -540,6 +550,8 @@ class BackupManager:
         stores.extend(branch["store"] for branch in manifest.get("branches", []))
         state_hashes = [branch["state"] for branch in manifest.get("branches", [])]
         referenced: List[str] = list(state_hashes)
+        if manifest["main"].get("groups"):
+            referenced.append(manifest["main"]["groups"])
         for store_manifest in stores:
             if store_manifest.get("manifest") is not None:
                 referenced.append(store_manifest["manifest"])
@@ -610,12 +622,18 @@ def capture_library_snapshot(db: "TapeScheduler") -> Dict[str, Any]:
 
         with db.store._lock:
             db.store.flush(force=True)
+            # Make sure proof-group metadata is checkpointed at the same
+            # committed point as the flushed SSTables before capturing it.
+            db.store._write_groups_state_locked()
             main_segments = db.store.capture_protected_segments()
         main_snapshot = {
             "store": db.store,
             "segments": list(main_segments),
             "protected": list(main_segments),
             "manifest_bytes": _read_bytes(db.store._manifest_path),
+            # Proof-group baselines and pending queues live next to the
+            # manifest.  None means a library that never registered a group.
+            "groups_bytes": _read_bytes(db.store._groups_path),
             # A flush makes the durable SSTables the sole source of truth and
             # clears the WAL; read whatever tail remains so the snapshot is
             # never coupled to that internal invariant.

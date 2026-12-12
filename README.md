@@ -295,6 +295,75 @@ with the live disk removed, merge/backup-disk stall independence, and
 subprocess crash recovery; `test/backup_crash_worker.py` provides the crash
 points.
 
+### Proof groups: prefix-scoped transcript acknowledgement
+
+The ordinary `db_set`/`db_get` interface also supports named **proof groups**
+so several proof-reading shifts can track the same overlapping transcript
+prefixes independently.  Each group registers a unique name against a key
+prefix that must start with `proof/`; prefixes may overlap.  At registration
+every currently committed matching key/value becomes the group's initial
+signed baseline, and every later matching ordinary write — including brand new
+keys and repeated writes of identical content — becomes one submission in a
+single process-wide commit order.  Writes committed before a group registers
+are never delivered to it.
+
+```python
+from src.tape_scheduler import TapeScheduler
+
+db = TapeScheduler("/var/lib/tape-archive")
+total = db.register_proof_group("total", "proof/")
+east = db.register_proof_group("east", "proof/east/")
+room = db.register_proof_group("room", "proof/east/1/")
+
+# Every ordinary write returns its unique, stable commit id.  The same id is
+# observed by every matching group and never changes across merges/reopens.
+commit_id = db.db_set("proof/east/1/a", "full transcript text")
+
+# A read transaction is fixed at one committed point.
+with east.begin_read_transaction() as tx:
+    tx.get_baseline("proof/east/1/a")   # signed text; None until acknowledged
+    batch = tx.claim(10)                 # earliest N pending, never advances
+
+# Sign a claimed batch.  It only takes effect while it is still the exact head
+# of the group's pending list; a wrong group, duplicate, reordered or stale
+# batch is rejected and moves nothing.
+result = east.ack(batch)
+result.accepted            # only one of two competing head batches can win
+result.remaining_commit_ids
+```
+
+Guarantees and storage model:
+
+- Registration, ordinary writes and acknowledgements are serialized into one
+  commit sequence, each persisted as one checksummed WAL frame carrying its
+  commit id.  A claim never advances progress; acknowledgement is optimistic
+  and only succeeds while the batch is still the queue head, so two shifts
+  signing different-length batches from the same start cannot both succeed.
+- Each group keeps its own signed baseline and pending submission list.  A new
+  key is invisible to a group's baseline until that group signs it.  Read
+  transactions snapshot both structures at open time, so transactions opened
+  before and after an acknowledgement each keep their own view.
+- Group metadata (`groups.json`) stores only baseline/pending *sequence
+  references*, never copies of transcript values.  A merge garbage-collects
+  every version that is not a current value, a signed baseline, or a pending
+  submission for some group, so disk space is reclaimed even while groups stay
+  offline.  In the 32×256 KiB east + 64×256 KiB west scenario the library
+  stays under 11 MiB while two groups are offline and under 3 MiB once every
+  group has signed, against 24 MiB of written data.
+- Reads, new submissions and acknowledgements complete while a background
+  merge's disk I/O is paused, because merge I/O never holds the commit lock.
+  A torn WAL tail (partial submission or acknowledgement) is discarded; a
+  complete-but-unanswered frame may apply as a whole; an interrupted merge
+  leaves the previous segments live, and reopening reconstructs current
+  values, baselines and pending lists from one consistent commit history.
+- Groups are part of whole-library backups and survive restore.
+
+`test/proof_group_acceptance.py` covers baseline/queue semantics, overlapping
+prefixes, optimistic batch races, snapshot isolation, the paused-merge
+guarantee, the 11 MiB/3 MiB footprint bounds with offline groups, backup
+restore, and subprocess crash recovery; `test/proof_group_crash_worker.py`
+provides the crash points.
+
 ### Acceptance verification
 
 Run the full tape acceptance suite directly:
@@ -303,6 +372,7 @@ Run the full tape acceptance suite directly:
 python3 -I test/tape_scheduler_acceptance.py
 python3 -I test/device_branch_acceptance.py
 python3 -I test/backup_acceptance.py
+python3 -I test/proof_group_acceptance.py
 ```
 
 Or run it with unittest alongside the original suites:
@@ -312,6 +382,7 @@ PYTHONPATH=/workspace python3 -m unittest \
   test.backup_acceptance \
   test.tape_scheduler_acceptance \
   test.device_branch_acceptance \
+  test.proof_group_acceptance \
   test.lsm_tree_tests \
   test.bloom_filter_tests \
   test.red_black_tree_tests \

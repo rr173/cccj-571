@@ -51,6 +51,9 @@ RESERVATION_PREFIX = "tape:reservation:"
 DEVICE_PREFIX = "device/"
 BRANCHES_DIRECTORY = "device-branches"
 
+# Proof groups track ordinary transcript submissions beneath this prefix.
+PROOF_PREFIX = "proof/"
+
 STATUS_ACTIVE = "active"
 STATUS_CANCELLED = "cancelled"
 
@@ -136,6 +139,30 @@ class BranchNotFoundError(BranchError):
 
 class InvalidBranchError(BranchError):
     code = "INVALID_BRANCH"
+
+
+class ProofGroupError(TapeSchedulerError):
+    """Base class for proof-group acknowledgement errors."""
+
+    code = "PROOF_GROUP_ERROR"
+
+
+class DuplicateProofGroupError(ProofGroupError):
+    code = "PROOF_GROUP_ALREADY_EXISTS"
+
+
+class ProofGroupNotFoundError(ProofGroupError):
+    code = "PROOF_GROUP_NOT_FOUND"
+
+
+class InvalidProofGroupError(ProofGroupError):
+    code = "INVALID_PROOF_GROUP"
+
+
+class StaleProofBatchError(ProofGroupError):
+    """A claimed batch is no longer the group's pending queue head."""
+
+    code = "PROOF_BATCH_STALE"
 
 
 @dataclass(frozen=True)
@@ -675,6 +702,141 @@ class DeviceReadTransaction:
         self.close()
 
 
+@dataclass(frozen=True)
+class ProofSubmission:
+    """One pending transcript submission as seen through a group view."""
+
+    key: str
+    value: str
+    commit_id: int
+
+    @property
+    def seq(self) -> int:
+        return self.commit_id
+
+    def as_tuple(self) -> Tuple[str, int, str]:
+        """The (key, commit id, full text) triple an acknowledgement expects."""
+        return (self.key, self.commit_id, self.value)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"key": self.key, "value": self.value, "commit_id": self.commit_id}
+
+
+@dataclass(frozen=True)
+class ProofSnapshot:
+    """Immutable group view captured at one commit point."""
+
+    name: str
+    prefix: str
+    registered_commit_id: int
+    baseline: Dict[str, str]
+    pending: Tuple[ProofSubmission, ...]
+    commit_seq: int
+
+
+class ProofReadTransaction:
+    """A read-only transaction over one proof group, fixed at open time.
+
+    Both baseline lookups and pending-queue claims observe the same committed
+    point: later transcript submissions or acknowledgements never change any
+    answer returned through this transaction.
+    """
+
+    def __init__(self, snapshot: ProofSnapshot):
+        self._snapshot = snapshot
+        self._closed = False
+
+    @property
+    def group_name(self) -> str:
+        return self._snapshot.name
+
+    @property
+    def prefix(self) -> str:
+        return self._snapshot.prefix
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise TransactionClosedError("proof read transaction is closed")
+
+    def get_baseline(self, key: str) -> Optional[str]:
+        """Return this group's acknowledged full text for one key.
+
+        A key the group has never acknowledged (including a key outside its
+        prefix, or one that already exists but has not reached the signed
+        baseline) is invisible until it is acknowledged by this group.
+        """
+        self._ensure_open()
+        if not isinstance(key, str) or not key.startswith(self._snapshot.prefix):
+            return None
+        return self._snapshot.baseline.get(key)
+
+    # Descriptive aliases used by acceptance callers.
+    get = get_baseline
+    read = get_baseline
+    db_get = get_baseline
+    get_signed = get_baseline
+    get_acknowledged = get_baseline
+
+    def baseline(self) -> Dict[str, str]:
+        self._ensure_open()
+        return dict(self._snapshot.baseline)
+
+    def list_baseline_keys(self) -> List[str]:
+        self._ensure_open()
+        return sorted(self._snapshot.baseline)
+
+    def claim(self, limit: int) -> List[ProofSubmission]:
+        """Return the earliest ``limit`` pending submissions at open time.
+
+        Claiming never advances the group's progress; calling it repeatedly or
+        from several transactions returns the same head.
+        """
+        self._ensure_open()
+        number = _positive_int(limit, "claim limit")
+        return list(self._snapshot.pending[:number])
+
+    claim_pending = claim
+    fetch_pending = claim
+    pending = claim
+
+    def pending_count(self) -> int:
+        self._ensure_open()
+        return len(self._snapshot.pending)
+
+    def close(self) -> None:
+        self._closed = True
+
+    def __enter__(self) -> "ProofReadTransaction":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
+
+
+@dataclass(frozen=True)
+class ProofAckResult:
+    """Outcome of one batch acknowledgement."""
+
+    accepted: bool
+    code: str
+    group: str
+    commit_id: int
+    advanced: int
+    remaining_commit_ids: Tuple[int, ...]
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.accepted
+
+    def __bool__(self) -> bool:
+        return self.accepted
+
+
 def _fsync_directory(path: Path) -> None:
     try:
         fd = os.open(str(path), os.O_RDONLY)
@@ -686,6 +848,77 @@ def _fsync_directory(path: Path) -> None:
         pass
     finally:
         os.close(fd)
+
+
+class ProofGroup:
+    """Handle for one registered proof group inside a tape scheduler.
+
+    The handle itself is lightweight; every operation reads or mutates the
+    shared library under the scheduler's commit lock.  Opening a read
+    transaction copies an immutable group snapshot, so two proof readers never
+    observe a half-applied acknowledgement.
+    """
+
+    def __init__(self, db: "TapeScheduler", name: str) -> None:
+        self._db = db
+        self.name = name
+
+    @property
+    def prefix(self) -> str:
+        return self._db.proof_group_prefix(self.name)
+
+    def begin_read_transaction(self) -> ProofReadTransaction:
+        return self._db.begin_proof_read_transaction(self.name)
+
+    # Aliases matching the rest of the scheduler's tolerant naming surface.
+    read_transaction = begin_read_transaction
+    open_read_transaction = begin_read_transaction
+    begin_read_only_transaction = begin_read_transaction
+    open_read_only_transaction = begin_read_transaction
+    begin_snapshot = begin_read_transaction
+    open_snapshot = begin_read_transaction
+    transaction = begin_read_transaction
+    snapshot = begin_read_transaction
+
+    def get_baseline(self, key: str) -> Optional[str]:
+        with self.begin_read_transaction() as tx:
+            return tx.get_baseline(key)
+
+    get = get_baseline
+    read = get_baseline
+    db_get = get_baseline
+
+    def claim(self, limit: int) -> List[ProofSubmission]:
+        with self.begin_read_transaction() as tx:
+            return tx.claim(limit)
+
+    claim_pending = claim
+    fetch_pending = claim
+
+    def ack(
+        self, entries: Sequence[Union[ProofSubmission, Tuple[str, int, str], Mapping[str, Any]]]
+    ) -> ProofAckResult:
+        return self._db.acknowledge_proof_batch(self.name, entries)
+
+    acknowledge = ack
+    sign = ack
+    ack_batch = ack
+
+    def ack_claim(self, limit: int) -> ProofAckResult:
+        """Claim the current head of length ``limit`` and sign it at once."""
+        batch = self.claim(limit)
+        return self.ack(batch)
+
+    def pending_count(self) -> int:
+        with self.begin_read_transaction() as tx:
+            return tx.pending_count()
+
+    def baseline(self) -> Dict[str, str]:
+        with self.begin_read_transaction() as tx:
+            return tx.baseline()
+
+    def __repr__(self) -> str:
+        return f"ProofGroup(name={self.name!r})"
 
 
 class TapeScheduler:
@@ -1657,13 +1890,18 @@ class TapeScheduler:
     # ------------------------------------------------------------------
     # Same LSM library also exposes ordinary single-key operations.
     # ------------------------------------------------------------------
-    def db_set(self, key: str, value: str) -> None:
+    def db_set(self, key: str, value: str) -> int:
+        """Commit one ordinary key/value write and return its commit id.
+
+        The returned integer is the write's unique, stable submission
+        identifier: it is identical for every matching proof group and never
+        changes across merges or reopenings.
+        """
         if isinstance(key, str) and key.startswith(DEVICE_PREFIX):
             with self._device_lock:
                 self._freeze_device_baselines(key)
-                self.store.put(key, value)
-            return
-        self.store.put(key, value)
+                return self.store.put(key, value)
+        return self.store.put(key, value)
 
     def db_get(self, key: str) -> Optional[str]:
         return self.store.get(key)
@@ -1824,6 +2062,224 @@ class TapeScheduler:
         from observing the middle of the update.
         """
         return self._device_lock
+
+    # ------------------------------------------------------------------
+    # Proof groups: prefix-scoped transcript acknowledgement
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_proof_prefix(prefix: Any) -> str:
+        if not isinstance(prefix, str) or not prefix.startswith(PROOF_PREFIX):
+            raise InvalidProofGroupError(
+                f"proof group prefixes must start with {PROOF_PREFIX!r}",
+                details={"prefix": prefix},
+            )
+        return prefix
+
+    @staticmethod
+    def _validate_proof_name(name: Any) -> str:
+        if name is None or isinstance(name, bool):
+            raise InvalidProofGroupError("proof group name is required")
+        text = name if isinstance(name, str) else str(name)
+        if not text:
+            raise InvalidProofGroupError("proof group name must be non-empty")
+        return text
+
+    def register_proof_group(
+        self, name: Union[str, int], prefix: str
+    ) -> ProofGroup:
+        """Register one uniquely named group over a ``proof/`` key prefix.
+
+        Prefixes may overlap.  At the registration commit every currently
+        committed matching key/value becomes the group's initial signed
+        baseline; matching ordinary writes committed afterwards enter the
+        group's pending queue in one process-wide commit order.  Writes from
+        before registration are never delivered.
+        """
+        group_name = self._validate_proof_name(name)
+        prefix = self._validate_proof_prefix(prefix)
+        with self._lock:
+            self._ensure_open()
+            if self.store.has_group(group_name):
+                raise DuplicateProofGroupError(
+                    f"proof group {group_name!r} already exists",
+                    details={"group": group_name},
+                )
+            self.store.register_group(group_name, prefix)
+        return ProofGroup(self, group_name)
+
+    # Aliases matching the domain language ("sign-up"/"subscription").
+    create_proof_group = register_proof_group
+    register_group = register_proof_group
+    create_group = register_proof_group
+    subscribe_proof_group = register_proof_group
+    proof_group = register_proof_group
+
+    def get_proof_group(self, name: Union[str, int]) -> ProofGroup:
+        group_name = self._validate_proof_name(name)
+        with self._lock:
+            self._ensure_open()
+            if not self.store.has_group(group_name):
+                raise ProofGroupNotFoundError(
+                    f"proof group {group_name!r} does not exist",
+                    details={"group": group_name},
+                )
+        return ProofGroup(self, group_name)
+
+    def list_proof_groups(self) -> List[str]:
+        with self._lock:
+            self._ensure_open()
+            return self.store.list_groups()
+
+    list_groups = list_proof_groups
+
+    def proof_group_prefix(self, name: Union[str, int]) -> str:
+        group_name = self._validate_proof_name(name)
+        with self._lock:
+            self._ensure_open()
+            snapshot = self.store.group_snapshot(group_name)
+        return snapshot["prefix"]
+
+    def begin_proof_read_transaction(
+        self, name: Union[str, int]
+    ) -> ProofReadTransaction:
+        """Open an immutable read transaction for one proof group.
+
+        The transaction captures the group baseline and the pending queue at
+        one committed point, so later submissions and acknowledgements cannot
+        change its answers.  Read transactions are in-process only and need no
+        recovery after a restart.
+        """
+        group_name = self._validate_proof_name(name)
+        with self._lock:
+            self._ensure_open()
+            snapshot = self.store.group_snapshot(group_name)
+        pending = tuple(
+            ProofSubmission(
+                key=entry["key"],
+                value=entry["value"],
+                commit_id=entry["seq"],
+            )
+            for entry in snapshot["pending"]
+        )
+        return ProofReadTransaction(
+            ProofSnapshot(
+                name=snapshot["name"],
+                prefix=snapshot["prefix"],
+                registered_commit_id=snapshot["registered_seq"],
+                baseline=dict(snapshot["baseline"]),
+                pending=pending,
+                commit_seq=snapshot["commit_seq"],
+            )
+        )
+
+    def claim_proof_submissions(
+        self, name: Union[str, int], limit: int
+    ) -> List[ProofSubmission]:
+        """Return the earliest ``limit`` pending submissions without progress."""
+        number = _positive_int(limit, "claim limit")
+        with self.begin_proof_read_transaction(name) as tx:
+            return tx.claim(number)
+
+    @staticmethod
+    def _normalize_proof_entries(
+        entries: Sequence[Any],
+    ) -> List[Tuple[str, int, str]]:
+        if entries is None:
+            raise InvalidProofGroupError("an acknowledgement batch is required")
+        normalized: List[Tuple[str, int, str]] = []
+        for item in entries:
+            if isinstance(item, ProofSubmission):
+                normalized.append((item.key, item.commit_id, item.value))
+            elif isinstance(item, Mapping):
+                try:
+                    key = str(item["key"])
+                    value = str(item["value"])
+                    commit_id = item.get("commit_id", item.get("seq"))
+                except (KeyError, TypeError) as exc:
+                    raise InvalidProofGroupError(
+                        "batch mapping needs key, value and commit_id"
+                    ) from exc
+                normalized.append((key, _integer_slot(commit_id), value))
+            elif isinstance(item, (list, tuple)) and len(item) == 3:
+                key, commit_id, value = item
+                normalized.append(
+                    (str(key), _integer_slot(commit_id), str(value))
+                )
+            else:
+                raise InvalidProofGroupError(
+                    "each batch entry must be a ProofSubmission, a mapping, or "
+                    "a (key, commit_id, value) triple"
+                )
+        if not normalized:
+            raise InvalidProofGroupError("an acknowledgement batch cannot be empty")
+        return normalized
+
+    def acknowledge_proof_batch(
+        self,
+        name: Union[str, int],
+        entries: Sequence[Any],
+    ) -> ProofAckResult:
+        """Sign one claimed batch if it is still the group's queue head.
+
+        A batch from the wrong group, a duplicate or reordered batch, or one
+        made stale by a concurrent acknowledgement never advances progress.
+        Only one of two concurrently signed batches starting at the same head
+        can take effect.
+        """
+        group_name = self._validate_proof_name(name)
+        normalized = self._normalize_proof_entries(entries)
+        with self._lock:
+            self._ensure_open()
+            if not self.store.has_group(group_name):
+                raise ProofGroupNotFoundError(
+                    f"proof group {group_name!r} does not exist",
+                    details={"group": group_name},
+                )
+            try:
+                outcome = self.store.ack_batch(group_name, normalized)
+            except KeyError as exc:
+                raise InvalidProofGroupError(
+                    str(exc), details={"group": group_name}
+                ) from exc
+        if outcome["accepted"]:
+            code = "ACCEPTED"
+            message = (
+                f"acknowledged {outcome['advanced']} submission(s) for group "
+                f"{group_name!r}"
+            )
+        else:
+            code = "STALE_BATCH"
+            message = (
+                f"batch is no longer the pending head of group {group_name!r}; "
+                "no progress changed"
+            )
+        return ProofAckResult(
+            accepted=outcome["accepted"],
+            code=code,
+            group=group_name,
+            commit_id=outcome["seq"],
+            advanced=outcome["advanced"],
+            remaining_commit_ids=tuple(outcome["remaining"]),
+            message=message,
+        )
+
+    acknowledge_batch = acknowledge_proof_batch
+    sign_proof_batch = acknowledge_proof_batch
+    ack_proof = acknowledge_proof_batch
+
+    def acknowledge_proof_batch_strict(
+        self, name: Union[str, int], entries: Sequence[Any]
+    ) -> ProofAckResult:
+        result = self.acknowledge_proof_batch(name, entries)
+        if not result.accepted:
+            raise StaleProofBatchError(
+                result.message,
+                details={
+                    "group": result.group,
+                    "remaining_commit_ids": list(result.remaining_commit_ids),
+                },
+            )
+        return result
 
     # ------------------------------------------------------------------
     # Online backup / offline restore
