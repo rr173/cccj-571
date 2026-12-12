@@ -32,6 +32,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote as _url_quote
 
+from .backup import (
+    BackupError,
+    BackupManager,
+    BackupJob,
+    BackupNotFoundError,
+    DuplicateBackupError,
+    capture_library_snapshot,
+    validate_backup_name,
+)
 from .lsm_store import LSMStore, MergeGate
 
 CONFIG_KEY = "tape:config:v1"
@@ -729,6 +738,12 @@ class TapeScheduler:
         )
         self._fault_point = fault_point
         self._load_branches_locked()
+
+        # Online backups started from this process.  Registration only holds
+        # library locks long enough to flush and capture immutable segments;
+        # the actual copy runs on the job's background thread.
+        self._backup_jobs: Dict[Tuple[str, str], BackupJob] = {}
+        self._backup_lock = threading.RLock()
 
         self._load_committed_state()
 
@@ -1810,6 +1825,149 @@ class TapeScheduler:
         """
         return self._device_lock
 
+    # ------------------------------------------------------------------
+    # Online backup / offline restore
+    # ------------------------------------------------------------------
+    def register_backup(
+        self,
+        name: Union[str, int],
+        backup_directory: Union[str, Path],
+        *,
+        fault_point: Optional[str] = None,
+        stall_hook: Optional[Any] = None,
+        wait: bool = False,
+        timeout: Optional[float] = None,
+    ) -> BackupJob:
+        """Register one whole-library backup without taking the library down.
+
+        The call captures a single committed point (config, active and
+        cancelled reservations, ordinary key/values, and every named branch's
+        view) and returns as soon as that point is registered.  Copying to the
+        backup disk continues on a background thread; the result is polled
+        through :class:`BackupJob` or :meth:`backup_status`.  Writes committed
+        after this call returns are never included.
+
+        A completed backup name can never be overwritten.  An interrupted
+        attempt leaves no completion marker, so the same name can be retried.
+        """
+        backup_name = validate_backup_name(name)
+        target_root = Path(backup_directory)
+        self._validate_backup_location(target_root)
+
+        manager = BackupManager(target_root)
+        if manager.is_complete(backup_name):
+            raise DuplicateBackupError(
+                f"completed backup {backup_name!r} already exists on this backup disk",
+                details={"backup": backup_name, "backup_root": str(target_root)},
+            )
+
+        # Capture the consistent point using only local library I/O.  No byte
+        # is written to the backup disk while these locks are held.
+        snapshot = capture_library_snapshot(self)
+
+        job = manager.start_backup(
+            backup_name,
+            snapshot,
+            fault_point=fault_point,
+            stall_hook=stall_hook,
+        )
+        with self._backup_lock:
+            self._backup_jobs[(str(target_root), backup_name)] = job
+        if wait:
+            job.wait(timeout)
+        return job
+
+    create_backup = register_backup
+    backup = register_backup
+
+    def get_backup_job(
+        self, name: Union[str, int], backup_directory: Union[str, Path]
+    ) -> Optional[BackupJob]:
+        backup_name = validate_backup_name(name)
+        with self._backup_lock:
+            return self._backup_jobs.get((str(Path(backup_directory)), backup_name))
+
+    def backup_status(
+        self, name: Union[str, int], backup_directory: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """Return the registration state, including backups from prior runs."""
+        backup_name = validate_backup_name(name)
+        target_root = Path(backup_directory)
+        with self._backup_lock:
+            job = self._backup_jobs.get((str(target_root), backup_name))
+        if job is not None and job.is_set():
+            return job.to_dict()
+        state = BackupManager(target_root).backup_state(backup_name)
+        if state is not None:
+            return state
+        if job is not None:
+            return job.to_dict()
+        raise BackupNotFoundError(
+            f"backup {backup_name!r} is not registered on this backup disk",
+            details={"backup": backup_name, "backup_root": str(target_root)},
+        )
+
+    def list_backups(self, backup_directory: Union[str, Path]) -> List[Dict[str, Any]]:
+        """Enumerate completed recovery points on one backup disk."""
+        return BackupManager(Path(backup_directory)).list_backups()
+
+    def wait_for_backup(
+        self,
+        name: Union[str, int],
+        backup_directory: Union[str, Path],
+        timeout: Optional[float] = None,
+    ) -> BackupJob:
+        job = self.get_backup_job(name, backup_directory)
+        if job is None:
+            # The registration may belong to a previous process; verify the
+            # committed recovery point instead of waiting on a live thread.
+            manager = BackupManager(Path(backup_directory))
+            state = manager.backup_state(validate_backup_name(name))
+            if state is not None and state.get("status") == "complete":
+                raise BackupError(f"backup {name!r} is already complete on disk")
+            raise BackupNotFoundError(
+                f"no in-process registration for backup {name!r}",
+            )
+        return job.wait(timeout)
+
+    def _validate_backup_location(self, target_root: Path) -> None:
+        library = self.directory.resolve()
+        try:
+            root = target_root.resolve()
+        except OSError:
+            root = target_root
+        if root == library or library in root.parents or root in library.parents:
+            raise BackupError(
+                "the backup directory must be outside the live library directory",
+                details={"library": str(library), "backup_root": str(target_root)},
+            )
+
+    @classmethod
+    def restore_backup(
+        cls,
+        name: Union[str, int],
+        backup_directory: Union[str, Path],
+        target_directory: Union[str, Path],
+    ) -> "TapeScheduler":
+        """Restore one completed backup into an empty directory and open it.
+
+        The handover machine needs no access to the original library: the
+        backup directory alone is enough to reconstruct a fully usable
+        scheduler, including its named rehearsal branches.
+        """
+        manager = BackupManager(Path(backup_directory))
+        target = manager.restore(validate_backup_name(name), target_directory)
+        return cls(target)
+
+    @classmethod
+    def restore(
+        cls,
+        name: Union[str, int],
+        backup_directory: Union[str, Path],
+        target_directory: Union[str, Path],
+    ) -> "TapeScheduler":
+        return cls.restore_backup(name, backup_directory, target_directory)
+
     def _ensure_open(self) -> None:
         if self._closed:
             raise TapeSchedulerError("scheduler is closed")
@@ -1821,6 +1979,15 @@ class TapeScheduler:
             with self._device_lock:
                 for branch in self._branches.values():
                     branch.close()
+            # Give in-flight copies a bounded chance to finish using the
+            # already-captured, protected segment files.  A backup thread is
+            # daemonized, so a genuinely stalled backup disk cannot block
+            # shutdown; the pending backup stays restorable neither way and
+            # its name can be retried after reopening.
+            with self._backup_lock:
+                jobs = list(self._backup_jobs.values())
+            for job in jobs:
+                job._event.wait(30)
             self.store.close()
             self._closed = True
 

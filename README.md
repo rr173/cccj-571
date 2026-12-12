@@ -228,6 +228,73 @@ read transactions, paused merge I/O, subprocess crash recovery, and the 8 MiB
 footprint bound; `test/device_branch_crash_worker.py` provides the crash
 points.
 
+### Online backup and offline restore
+
+The successor machine never sees the live library directory — it only
+receives a backup disk.  The scheduler can therefore register a whole-library
+recovery point while the library keeps serving writes, and rebuild a fully
+usable library from that disk into an empty directory:
+
+```python
+from src.tape_scheduler import TapeScheduler
+
+db = TapeScheduler("/var/lib/tape-archive")
+
+# Registration captures one committed point and returns at once; the copy to
+# the backup disk continues on a background thread.  Writes committed after
+# this call returns are never part of this recovery point.
+job = db.register_backup("shift-a", "/mnt/backup-disk")
+job.wait()                         # optional: poll status instead
+db.backup_status("shift-a", "/mnt/backup-disk")   # "pending" / "complete"
+
+# On the handover machine, the backup directory alone is enough.  The target
+# must be an empty directory; the result is an ordinary open scheduler.
+successor = TapeScheduler.restore_backup(
+    "shift-a", "/mnt/backup-disk", "/var/lib/tape-archive",
+)
+```
+
+What one recovery point contains, all fixed at the same committed state:
+
+- the controller/drive configuration;
+- every reservation, including cancelled IDs and their status at the point;
+- ordinary key/value data; and
+- every named rehearsal branch, its baseline and its private writes.
+
+Guarantees and layout:
+
+- Registration only holds the commit locks long enough to flush each store
+  (moving the memtable into immutable, protected SSTables) and capture the
+  live segment lists.  All backup-disk I/O runs afterwards without those
+  locks, so a stalled backup disk never blocks a reservation or a main/branch
+  device write, and a library merge paused in disk I/O never blocks
+  registration.
+- The backup disk is a content-addressed object store (`objects/`) plus one
+  directory per backup (`backups/<name>/`).  SSTables are stored one JSON
+  line per object, so unchanged records are shared byte-for-byte between
+  recovery points.  In the representative scenario (96 x 256 KiB
+  incompressible transcripts, two equal-length replacements, one
+  cancellation, and a live LSM merge between registrations) the second
+  completed backup adds about 0.5 MiB, comfortably inside the 2 MiB budget.
+- A backup is published only once every object and the checksummed manifest
+  are durable and a completion marker is renamed into place.  A process
+  killed mid-copy leaves the old backups restorable, the half backup
+  unrestorable (no completion marker), and its name retryable — retrying
+  removes the stale staging directory but reuses every shared object.
+- Two completed names never overwrite each other; reusing a completed name
+  raises `DuplicateBackupError`.  Restore verifies every referenced object's
+  SHA-256 before writing anything into the target and refuses a non-empty
+  target, so a failed restore never leaves a partial library.
+- A torn WAL tail is discarded on recovery as before, so a backup registered
+  after such a crash can never contain the partially written record.
+
+`test/backup_acceptance.py` covers the immediate-return registration,
+point-in-time consistency across every view, post-registration write
+exclusion, the two-generation 2 MiB footprint bound, independent restores
+with the live disk removed, merge/backup-disk stall independence, and
+subprocess crash recovery; `test/backup_crash_worker.py` provides the crash
+points.
+
 ### Acceptance verification
 
 Run the full tape acceptance suite directly:
@@ -235,12 +302,14 @@ Run the full tape acceptance suite directly:
 ```bash
 python3 -I test/tape_scheduler_acceptance.py
 python3 -I test/device_branch_acceptance.py
+python3 -I test/backup_acceptance.py
 ```
 
 Or run it with unittest alongside the original suites:
 
 ```bash
 PYTHONPATH=/workspace python3 -m unittest \
+  test.backup_acceptance \
   test.tape_scheduler_acceptance \
   test.device_branch_acceptance \
   test.lsm_tree_tests \
